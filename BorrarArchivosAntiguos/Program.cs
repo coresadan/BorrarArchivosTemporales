@@ -5,13 +5,10 @@ using System.Collections.Generic;
 using System.Text.Json;
 using System.Threading.Tasks;
 using System.Net.Http;
-using System.Security.Principal;
-using System.Diagnostics;
 using Telegram.Bot;
 
 namespace LimpiadorSantos2026
 {
-    // --- CLASES DE CONFIGURACIÓN ---
     public class TareaLimpieza
     {
         public string Ruta { get; set; }
@@ -27,237 +24,156 @@ namespace LimpiadorSantos2026
 
     public class AppConfig
     {
-        public string _ayudaModos { get; set; }
+        public string _ayuda { get; set; }
         public bool SoloSimulacion { get; set; }
+        public bool ModoAutomatico { get; set; }
         public TelegramConfig Telegram { get; set; }
         public List<TareaLimpieza> Tareas { get; set; }
     }
 
-    // --- LÓGICA PRINCIPAL ---
     class Program
     {
         private static readonly HttpClient client = new HttpClient();
         private static List<string> logsEjecucion = new List<string>();
-        // Acumulador global para el resumen final
         private static double espacioTotalAcumuladoMB = 0;
 
         static async Task Main(string[] args)
         {
-            // Auto-elevación a Administrador
-            if (!EsAdministrador())
-            {
-                EjecutarComoAdministrador();
-                return;
-            }
-
             string configPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "config.json");
 
             if (!File.Exists(configPath))
             {
                 CrearConfiguracionPorDefecto(configPath);
-                Console.WriteLine("✨ Se ha generado 'config.json' automáticamente.");
-                Console.WriteLine("Revísalo y pulsa cualquier tecla para continuar...");
+                Console.WriteLine("✨ 'config.json' generado. Fino señores.");
                 Console.ReadKey();
+                return;
             }
 
             try
             {
-                // 1. Cargar configuración
                 var jsonContent = File.ReadAllText(configPath);
                 var config = JsonSerializer.Deserialize<AppConfig>(jsonContent);
 
-                if (config.SoloSimulacion)
-                {
-                    RegistrarLog("🛡️ MODO SIMULACIÓN ACTIVADO: No se realizará ningún borrado real.");
-                }
+                string modoTexto = config.ModoAutomatico ? "🤖 MODO AUTOMÁTICO" : "👤 MODO ASISTIDO";
+                RegistrarLog($"{modoTexto} - Iniciando escaneo detallado...");
 
-                RegistrarLog("🚀 INICIANDO LIMPIEZA AUTOMÁTICA");
-
-                // 2. Procesar cada carpeta configurada
+                // 1. ESCANEO DETALLADO (Listando archivo por archivo)
                 foreach (var tarea in config.Tareas)
                 {
-                    EjecutarLimpieza(tarea.Ruta, tarea.DiasAntiguedad, config.SoloSimulacion);
+                    ListarArchivosAntiguos(tarea.Ruta, tarea.DiasAntiguedad);
                 }
 
-                // Resumen Total de Espacio
                 RegistrarLog("-----------------------------------");
-                RegistrarLog($"📊 RESUMEN FINAL: Se han procesado {espacioTotalAcumuladoMB:F2} MB en total.");
-                RegistrarLog("✅ PROCESO FINALIZADO");
+                RegistrarLog($"📊 RESUMEN: {espacioTotalAcumuladoMB:F2} MB detectados para borrar.");
 
-                // 3. Guardar Log físico
-                string nombreArchivoLog = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, $"Log_Limpieza_{DateTime.Now:yyyyMMdd}.txt");
-                File.AppendAllLines(nombreArchivoLog, logsEjecucion);
-
-                // 4. Notificar a Telegram según el Modo elegido
-                if (config.Telegram != null)
+                // 2. CONTROL DE FLUJO
+                if (!config.ModoAutomatico)
                 {
-                    string resumenFinal = string.Join("\n", logsEjecucion);
-                    if (resumenFinal.Length > 4000)
-                        resumenFinal = resumenFinal.Substring(0, 3900) + "\n... (Log recortado por longitud)";
-
-                    switch (config.Telegram.Modo)
+                    Console.ForegroundColor = ConsoleColor.Yellow;
+                    Console.WriteLine("\n⚠️ ¿Deseas proceder con el borrado físico? (S/N)");
+                    Console.ResetColor();
+                    var tecla = Console.ReadKey(true);
+                    if (tecla.Key != ConsoleKey.S)
                     {
-                        case 0:
-                            Console.WriteLine("ℹ️ Modo 0: Notificaciones desactivadas.");
-                            break;
-                        case 1:
-                            await EnviarConLibreria(config.Telegram, resumenFinal);
-                            break;
-                        case 2:
-                            await EnviarMetodoWeb(config.Telegram, resumenFinal);
-                            break;
+                        RegistrarLog("❌ Operación cancelada.");
+                        await FinalizarSesion(config);
+                        return;
                     }
                 }
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"❌ Error crítico: {ex.Message}");
-            }
 
-            Console.WriteLine("\nPresiona cualquier tecla para salir...");
-            Console.ReadKey();
+                // 3. BORRADO REAL
+                if (!config.SoloSimulacion)
+                {
+                    RegistrarLog("🧹 BORRANDO ARCHIVOS...");
+                    foreach (var tarea in config.Tareas)
+                    {
+                        BorrarArchivos(tarea.Ruta, tarea.DiasAntiguedad);
+                    }
+                }
+                else
+                {
+                    RegistrarLog("🛡️ MODO SIMULACIÓN: No se han realizado cambios.");
+                }
+
+                await FinalizarSesion(config);
+            }
+            catch (Exception ex) { Console.WriteLine($"❌ Error: {ex.Message}"); }
         }
 
-        // --- MODO 1: LIBRERÍA OFICIAL (TELEGRAM.BOT) ---
-        static async Task EnviarConLibreria(TelegramConfig config, string mensaje)
+        static void ListarArchivosAntiguos(string ruta, int dias)
         {
+            if (!Directory.Exists(ruta)) return;
+
             try
             {
-                var botClient = new TelegramBotClient(config.Token);
-                await botClient.SendMessage(config.ChatId, mensaje);
-                Console.WriteLine("📲 [Modo 1] Notificación enviada mediante Librería Oficial.");
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"❌ Error en Modo 1 (Librería): {ex.Message}");
-            }
-        }
+                DirectoryInfo carpeta = new DirectoryInfo(ruta);
+                var archivos = carpeta.GetFiles().Where(f => (DateTime.Now - f.CreationTime).TotalDays > dias).ToList();
 
-        // --- MODO 2: MÉTODO WEB DIRECTO (HTTPCLIENT) ---
-        static async Task EnviarMetodoWeb(TelegramConfig config, string mensaje)
-        {
-            try
-            {
-                string textoCodificado = Uri.EscapeDataString(mensaje);
-                string url = $"https://api.telegram.org/bot{config.Token}/sendMessage?chat_id={config.ChatId}&text={textoCodificado}";
-                var response = await client.GetAsync(url);
+                double megasCarpeta = archivos.Sum(f => f.Length) / 1024.0 / 1024.0;
+                espacioTotalAcumuladoMB += megasCarpeta;
 
-                if (response.IsSuccessStatusCode)
-                    Console.WriteLine("📲 [Modo 2] Notificación enviada mediante Petición Web.");
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"❌ Error en Modo 2 (Web): {ex.Message}");
-            }
-        }
+                RegistrarLog($"📂 Carpeta: {ruta} ({archivos.Count} archivos)");
 
-        static void EjecutarLimpieza(string ruta, int dias, bool soloSimulacion)
-        {
-            // Lista Negra de Seguridad
-            string[] listaNegra = {
-                @"C:\Windows",
-                @"C:\Windows\System32",
-                @"C:\Users",
-                Path.GetPathRoot(Environment.SystemDirectory)
-            };
-
-            if (listaNegra.Any(critica => ruta.TrimEnd('\\').Equals(critica.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)))
-            {
-                RegistrarLog($"🚫 BLOQUEADO POR SEGURIDAD: La ruta '{ruta}' es crítica para el sistema.");
-                return;
-            }
-
-            if (!Directory.Exists(ruta))
-            {
-                RegistrarLog($"⚠️ Carpeta no encontrada: {ruta}");
-                return;
-            }
-
-            DirectoryInfo carpeta = new DirectoryInfo(ruta);
-            var archivosAntiguos = carpeta.GetFiles()
-                .Where(f => (DateTime.Now - f.CreationTime).TotalDays > dias)
-                .ToList();
-
-            long bytesCarpeta = archivosAntiguos.Sum(f => f.Length);
-            double megasCarpeta = bytesCarpeta / 1024.0 / 1024.0;
-            espacioTotalAcumuladoMB += megasCarpeta;
-
-            RegistrarLog($"📂 Carpeta: {ruta} ({archivosAntiguos.Count} archivos | {megasCarpeta:F2} MB detectados)");
-
-            foreach (var archivo in archivosAntiguos)
-            {
-                try
+                foreach (var archivo in archivos)
                 {
                     double tamanoMB = archivo.Length / 1024.0 / 1024.0;
-                    if (soloSimulacion)
-                    {
-                        RegistrarLog($"   [SIMULADO] ({tamanoMB:F2} MB) -> {archivo.Name}");
-                    }
-                    else
-                    {
-                        archivo.Delete();
-                        RegistrarLog($"   🗑️ Borrado ({tamanoMB:F2} MB): {archivo.Name}");
-                    }
-                }
-                catch (Exception ex)
-                {
-                    RegistrarLog($"   ❌ Error en {archivo.Name}: {ex.Message}");
+                    RegistrarLog($"   [DETECTADO] ({tamanoMB:F2} MB) -> {archivo.Name}");
                 }
             }
+            catch (Exception ex) { RegistrarLog($"❌ Error listando {ruta}: {ex.Message}"); }
         }
 
-        // --- MÉTODOS DE ELEVACIÓN DE PRIVILEGIOS ---
-        static bool EsAdministrador()
+        static void BorrarArchivos(string ruta, int dias)
         {
-            using (WindowsIdentity identity = WindowsIdentity.GetCurrent())
-            {
-                WindowsPrincipal principal = new WindowsPrincipal(identity);
-                return principal.IsInRole(WindowsBuiltInRole.Administrator);
-            }
-        }
-
-        static void EjecutarComoAdministrador()
-        {
-            ProcessStartInfo info = new ProcessStartInfo
-            {
-                FileName = Process.GetCurrentProcess().MainModule.FileName,
-                UseShellExecute = true,
-                Verb = "runas" // Dispara el aviso de UAC de Windows
-            };
+            if (!Directory.Exists(ruta)) return;
             try
             {
-                Process.Start(info);
+                DirectoryInfo carpeta = new DirectoryInfo(ruta);
+                var archivos = carpeta.GetFiles().Where(f => (DateTime.Now - f.CreationTime).TotalDays > dias).ToList();
+                foreach (var archivo in archivos)
+                {
+                    try { archivo.Delete(); } catch { }
+                }
+                RegistrarLog($"✅ Limpieza completada en: {ruta}");
             }
-            catch (Exception)
+            catch { }
+        }
+
+        static async Task FinalizarSesion(AppConfig config)
+        {
+            RegistrarLog("🏁 PROCESO FINALIZADO");
+
+            string nombreArchivoLog = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, $"Log_{DateTime.Now:yyyyMMdd}.txt");
+            File.AppendAllLines(nombreArchivoLog, logsEjecucion);
+
+            if (config.Telegram != null && config.Telegram.Modo != 0)
             {
-                Console.WriteLine("❌ Se requieren permisos de administrador para continuar.");
+                string mensaje = string.Join("\n", logsEjecucion);
+                if (mensaje.Length > 4000) mensaje = mensaje.Substring(0, 3900) + "...";
+                if (config.Telegram.Modo == 1) await EnviarConLibreria(config.Telegram, mensaje);
+                else if (config.Telegram.Modo == 2) await EnviarMetodoWeb(config.Telegram, mensaje);
+            }
+
+            if (config.ModoAutomatico)
+            {
+                Console.WriteLine("\n🚀 Cerrando solo...");
+                await Task.Delay(1000);
+            }
+            else
+            {
+                Console.WriteLine("\nPresiona cualquier tecla para salir...");
+                Console.ReadKey();
             }
         }
 
-        static void CrearConfiguracionPorDefecto(string path)
+        static async Task EnviarConLibreria(TelegramConfig config, string mensaje)
         {
-            var config = new AppConfig
-            {
-                _ayudaModos = "0: Off | 1: Lib | 2: Web",
-                SoloSimulacion = true,
-                Telegram = new TelegramConfig
-                {
-                    Token = "8572448307:AAEpWviIJ0qqd1YPBXysRjl2SpsXmUprVIw",
-                    ChatId = "5688537233",
-                    Modo = 2
-                },
-                Tareas = new List<TareaLimpieza>
-                {
-                    new TareaLimpieza { Ruta = @"C:\Windows\Temp", DiasAntiguedad = 7 },
-                    new TareaLimpieza {
-                        Ruta = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Temp"),
-                        DiasAntiguedad = 5
-                    }
-                }
-            };
+            try { var bot = new TelegramBotClient(config.Token); await bot.SendMessage(config.ChatId, mensaje); } catch { }
+        }
 
-            var opciones = new JsonSerializerOptions { WriteIndented = true };
-            File.WriteAllText(path, JsonSerializer.Serialize(config, opciones));
+        static async Task EnviarMetodoWeb(TelegramConfig config, string mensaje)
+        {
+            try { string url = $"https://api.telegram.org/bot{config.Token}/sendMessage?chat_id={config.ChatId}&text={Uri.EscapeDataString(mensaje)}"; await client.GetAsync(url); } catch { }
         }
 
         static void RegistrarLog(string mensaje)
@@ -265,6 +181,22 @@ namespace LimpiadorSantos2026
             string linea = $"[{DateTime.Now:HH:mm:ss}] {mensaje}";
             Console.WriteLine(linea);
             logsEjecucion.Add(linea);
+        }
+
+        static void CrearConfiguracionPorDefecto(string path)
+        {
+            var config = new AppConfig
+            {
+                _ayuda = "Telegram: 0=Off, 1=Lib, 2=Web | ModoAutomatico: true=solo, false=espera confirmacion",
+                SoloSimulacion = true,
+                ModoAutomatico = true,
+                Telegram = new TelegramConfig { Token = "8572448307:AAEpWviIJ0qqd1YPBXysRjl2SpsXmUprVIw", ChatId = "5688537233", Modo = 2 },
+                Tareas = new List<TareaLimpieza> {
+                    new TareaLimpieza { Ruta = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Temp"), DiasAntiguedad = 7 },
+                    new TareaLimpieza { Ruta = Path.GetTempPath(), DiasAntiguedad = 5 }
+                }
+            };
+            File.WriteAllText(path, JsonSerializer.Serialize(config, new JsonSerializerOptions { WriteIndented = true }));
         }
     }
 }
