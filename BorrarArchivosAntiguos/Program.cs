@@ -5,6 +5,8 @@ using System.Collections.Generic;
 using System.Text.Json;
 using System.Threading.Tasks;
 using System.Net.Http;
+using System.Security.Principal;
+using System.Diagnostics;
 using Telegram.Bot;
 
 namespace LimpiadorSantos2026
@@ -36,9 +38,18 @@ namespace LimpiadorSantos2026
     {
         private static readonly HttpClient client = new HttpClient();
         private static List<string> logsEjecucion = new List<string>();
+        // Acumulador global para el resumen final
+        private static double espacioTotalAcumuladoMB = 0;
 
         static async Task Main(string[] args)
         {
+            // Auto-elevación a Administrador
+            if (!EsAdministrador())
+            {
+                EjecutarComoAdministrador();
+                return;
+            }
+
             string configPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "config.json");
 
             if (!File.Exists(configPath))
@@ -62,12 +73,15 @@ namespace LimpiadorSantos2026
 
                 RegistrarLog("🚀 INICIANDO LIMPIEZA AUTOMÁTICA");
 
-                // 2. Procesar cada carpeta configurada (pasamos el modo simulación)
+                // 2. Procesar cada carpeta configurada
                 foreach (var tarea in config.Tareas)
                 {
                     EjecutarLimpieza(tarea.Ruta, tarea.DiasAntiguedad, config.SoloSimulacion);
                 }
 
+                // Resumen Total de Espacio
+                RegistrarLog("-----------------------------------");
+                RegistrarLog($"📊 RESUMEN FINAL: Se han procesado {espacioTotalAcumuladoMB:F2} MB en total.");
                 RegistrarLog("✅ PROCESO FINALIZADO");
 
                 // 3. Guardar Log físico
@@ -139,6 +153,20 @@ namespace LimpiadorSantos2026
 
         static void EjecutarLimpieza(string ruta, int dias, bool soloSimulacion)
         {
+            // Lista Negra de Seguridad
+            string[] listaNegra = {
+                @"C:\Windows",
+                @"C:\Windows\System32",
+                @"C:\Users",
+                Path.GetPathRoot(Environment.SystemDirectory)
+            };
+
+            if (listaNegra.Any(critica => ruta.TrimEnd('\\').Equals(critica.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)))
+            {
+                RegistrarLog($"🚫 BLOQUEADO POR SEGURIDAD: La ruta '{ruta}' es crítica para el sistema.");
+                return;
+            }
+
             if (!Directory.Exists(ruta))
             {
                 RegistrarLog($"⚠️ Carpeta no encontrada: {ruta}");
@@ -150,11 +178,11 @@ namespace LimpiadorSantos2026
                 .Where(f => (DateTime.Now - f.CreationTime).TotalDays > dias)
                 .ToList();
 
-            // Calculamos el espacio total en Bytes y convertimos a MB
-            long bytesTotales = archivosAntiguos.Sum(f => f.Length);
-            double megasTotales = bytesTotales / 1024.0 / 1024.0;
+            long bytesCarpeta = archivosAntiguos.Sum(f => f.Length);
+            double megasCarpeta = bytesCarpeta / 1024.0 / 1024.0;
+            espacioTotalAcumuladoMB += megasCarpeta;
 
-            RegistrarLog($"📂 Carpeta: {ruta} ({archivosAntiguos.Count} archivos | {megasTotales:F2} MB detectados)");
+            RegistrarLog($"📂 Carpeta: {ruta} ({archivosAntiguos.Count} archivos | {megasCarpeta:F2} MB detectados)");
 
             foreach (var archivo in archivosAntiguos)
             {
@@ -178,15 +206,43 @@ namespace LimpiadorSantos2026
             }
         }
 
+        // --- MÉTODOS DE ELEVACIÓN DE PRIVILEGIOS ---
+        static bool EsAdministrador()
+        {
+            using (WindowsIdentity identity = WindowsIdentity.GetCurrent())
+            {
+                WindowsPrincipal principal = new WindowsPrincipal(identity);
+                return principal.IsInRole(WindowsBuiltInRole.Administrator);
+            }
+        }
+
+        static void EjecutarComoAdministrador()
+        {
+            ProcessStartInfo info = new ProcessStartInfo
+            {
+                FileName = Process.GetCurrentProcess().MainModule.FileName,
+                UseShellExecute = true,
+                Verb = "runas" // Dispara el aviso de UAC de Windows
+            };
+            try
+            {
+                Process.Start(info);
+            }
+            catch (Exception)
+            {
+                Console.WriteLine("❌ Se requieren permisos de administrador para continuar.");
+            }
+        }
+
         static void CrearConfiguracionPorDefecto(string path)
         {
             var config = new AppConfig
             {
-                _ayudaModos = "0: Off | 1: Librería Telegram.Bot | 2: Método Web Directo",
-                SoloSimulacion = true, // Activado por defecto por seguridad.
+                _ayudaModos = "0: Off | 1: Lib | 2: Web",
+                SoloSimulacion = true,
                 Telegram = new TelegramConfig
                 {
-                    Token = "8753308034:AAEKnztxsi40M1nNtlNrj2Od8HeMWIu-SOo",
+                    Token = "8572448307:AAEpWviIJ0qqd1YPBXysRjl2SpsXmUprVIw",
                     ChatId = "5688537233",
                     Modo = 2
                 },
@@ -203,6 +259,7 @@ namespace LimpiadorSantos2026
             var opciones = new JsonSerializerOptions { WriteIndented = true };
             File.WriteAllText(path, JsonSerializer.Serialize(config, opciones));
         }
+
         static void RegistrarLog(string mensaje)
         {
             string linea = $"[{DateTime.Now:HH:mm:ss}] {mensaje}";
